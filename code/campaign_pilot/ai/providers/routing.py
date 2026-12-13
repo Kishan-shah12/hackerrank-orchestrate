@@ -45,8 +45,10 @@ def _normalize_provider_name(val: Optional[str]) -> Optional[str]:
     if val is None or val.strip() == "":
         return None
     low = val.strip().lower()
-    if low not in ("ollama", "gemini"):
-        raise ProviderConfigError(f"Invalid provider name {val!r}; expected 'ollama' or 'gemini'.")
+    if low not in ("ollama", "gemini", "macos_vision"):
+        raise ProviderConfigError(
+            f"Invalid provider name {val!r}; expected 'ollama', 'gemini', or 'macos_vision'."
+        )
     return low
 
 
@@ -85,10 +87,15 @@ class RoutingConfig:
         exp_ov = _normalize_provider_name(os.environ.get("EXPERIMENT_ANALYZER_PROVIDER"))
 
         if mode == AIMode.LOCAL:
+            creative_local = creative_ov or (
+                "macos_vision"
+                if _parse_bool(os.environ.get("ALLOW_LOCAL_VISION_FALLBACK"), default=False)
+                else "ollama"
+            )
             mapping = {
                 TaskType.CAMPAIGN_REASONING: "ollama",
-                TaskType.CREATIVE_IMAGE: "ollama",
-                TaskType.CREATIVE_VIDEO: "ollama",
+                TaskType.CREATIVE_IMAGE: creative_local,
+                TaskType.CREATIVE_VIDEO: creative_local,
                 TaskType.EXPERIMENT_INTERPRETATION: "ollama",
             }
         elif mode == AIMode.GEMINI:
