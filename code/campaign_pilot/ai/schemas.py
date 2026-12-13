@@ -189,10 +189,39 @@ def collect_valid_evidence_ids(bundle: "EvidenceBundle") -> set[str]:
     return valid
 
 
+def normalize_evidence_refs(refs: list[str], valid_ids: set[str]) -> list[str]:
+    """
+    Safely normalize `evidence_refs`:
+    - Preserves order and removes exact duplicates.
+    - If an item contains comma/colon/semicolon delimiters, splits it ONLY if every
+      trimmed non-empty token is in `valid_ids`; otherwise leaves the original item
+      intact so validation rejects it.
+    """
+    import re
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in refs:
+        trimmed = item.strip()
+        if any(sep in trimmed for sep in (",", ":", ";")) and trimmed not in valid_ids:
+            tokens = [t.strip() for t in re.split(r"[,:;]+", trimmed) if t.strip()]
+            if tokens and all(t in valid_ids for t in tokens):
+                for t in tokens:
+                    if t not in seen:
+                        seen.add(t)
+                        out.append(t)
+                continue
+        val = trimmed if trimmed in valid_ids else item
+        if val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
 def validate_campaign_analysis_against_bundle(
     analysis: CampaignAnalysis, bundle: "EvidenceBundle"
 ) -> CampaignAnalysis:
-    """Reject any CampaignAnalysis containing hallucinated case_id, ad_id, delivery_id, comparison_id, or evidence_refs."""
+    """Normalize valid comma-joined evidence_refs and reject any hallucinated IDs."""
     if analysis.case_id != bundle.request.case_id:
         raise ValueError(
             f"case_id mismatch: got {analysis.case_id!r}, expected {bundle.request.case_id!r}"
@@ -205,37 +234,57 @@ def validate_campaign_analysis_against_bundle(
     }
     valid_comparison_ids = {c.comparison_id for c in bundle.comparisons}
 
-    def _check_refs(refs: list[str], context: str) -> None:
-        bad = [r for r in refs if r not in valid_ids]
+    def _check_refs(refs: list[str], context: str) -> list[str]:
+        norm = normalize_evidence_refs(refs, valid_ids)
+        bad = [r for r in norm if r not in valid_ids]
         if bad:
             raise ValueError(f"Hallucinated evidence_refs in {context}: {bad}")
+        return norm
 
+    norm_findings = []
     for idx, f in enumerate(analysis.performance_findings):
-        _check_refs(f.evidence_refs, f"performance_findings[{idx}]")
+        norm_refs = _check_refs(f.evidence_refs, f"performance_findings[{idx}]")
+        norm_findings.append(f.model_copy(update={"evidence_refs": norm_refs}))
 
+    norm_ads = []
     for idx, a in enumerate(analysis.ad_assessments):
         if a.ad_id not in valid_ad_ids:
             raise ValueError(f"Unknown ad_id in ad_assessments[{idx}]: {a.ad_id!r}")
         bad_delivs = [d for d in a.delivery_ids if d not in valid_delivery_ids]
         if bad_delivs:
             raise ValueError(f"Unknown delivery_ids in ad_assessments[{idx}]: {bad_delivs}")
-        _check_refs(a.evidence_refs, f"ad_assessments[{idx}]")
+        norm_refs = _check_refs(a.evidence_refs, f"ad_assessments[{idx}]")
+        norm_ads.append(a.model_copy(update={"evidence_refs": norm_refs}))
 
+    norm_comps = []
     for idx, c in enumerate(analysis.comparison_assessments):
         if c.comparison_id not in valid_comparison_ids:
             raise ValueError(
                 f"Unknown comparison_id in comparison_assessments[{idx}]: {c.comparison_id!r}"
             )
-        _check_refs(c.evidence_refs, f"comparison_assessments[{idx}]")
+        norm_refs = _check_refs(c.evidence_refs, f"comparison_assessments[{idx}]")
+        norm_comps.append(c.model_copy(update={"evidence_refs": norm_refs}))
 
+    norm_creatives = []
     for idx, cr in enumerate(analysis.creative_recommendations):
         if cr.ad_id is not None and cr.ad_id not in valid_ad_ids:
             raise ValueError(
                 f"Unknown ad_id in creative_recommendations[{idx}]: {cr.ad_id!r}"
             )
-        _check_refs(cr.evidence_refs, f"creative_recommendations[{idx}]")
+        norm_refs = _check_refs(cr.evidence_refs, f"creative_recommendations[{idx}]")
+        norm_creatives.append(cr.model_copy(update={"evidence_refs": norm_refs}))
 
+    norm_tests = []
     for idx, pt in enumerate(analysis.proposed_tests):
-        _check_refs(pt.evidence_refs, f"proposed_tests[{idx}]")
+        norm_refs = _check_refs(pt.evidence_refs, f"proposed_tests[{idx}]")
+        norm_tests.append(pt.model_copy(update={"evidence_refs": norm_refs}))
 
-    return analysis
+    return analysis.model_copy(
+        update={
+            "performance_findings": norm_findings,
+            "ad_assessments": norm_ads,
+            "comparison_assessments": norm_comps,
+            "creative_recommendations": norm_creatives,
+            "proposed_tests": norm_tests,
+        }
+    )

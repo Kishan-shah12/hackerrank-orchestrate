@@ -12,6 +12,7 @@ from .cache import PersistentCache
 from .creative_analyzer import CreativeAnalyzer
 from .experiment_analyzer import ExperimentAnalysisSummary, analyze_experiments
 from .gemini_client import GeminiClient
+from .providers.base import ProviderMalformedResponseError
 from .providers.gemini_provider import GeminiProvider
 from .providers.provider_manager import ProviderManager
 from .providers.routing import AIMode, RoutingConfig, TaskType
@@ -276,24 +277,55 @@ class CampaignReasoner:
             f"{context_json}"
         )
 
-        try:
-            resp = provider.generate_structured(
-                prompt=prompt_text,
-                system_instruction=self.system_prompt,
-                response_schema=CampaignAnalysis,
-            )
-            validated = validate_campaign_analysis_against_bundle(resp.parsed, bundle)
-        except Exception as exc:
-            self.tracker.record(
-                case_id=bundle.request.case_id,
-                provider=provider.provider_name,
-                model_id=model_id,
-                call_type="campaign_reasoning",
-                cached=False,
-                success=False,
-                error=str(exc),
-            )
-            raise
+        last_exc: Optional[Exception] = None
+        resp = None
+        validated = None
+
+        for attempt in range(2):
+            attempt_prompt = prompt_text
+            if attempt == 1 and last_exc is not None:
+                attempt_prompt = (
+                    f"{prompt_text}\n\n"
+                    f"CORRECTION REQUIRED: Your previous output failed validation with: {last_exc}\n"
+                    "Return each evidence_refs ID as a separate plain string from `valid_evidence_ids` "
+                    "(no prefixes like 'ad_67:', no comma-joined strings) and valid JSON matching CampaignAnalysis."
+                )
+            try:
+                resp = provider.generate_structured(
+                    prompt=attempt_prompt,
+                    system_instruction=self.system_prompt,
+                    response_schema=CampaignAnalysis,
+                )
+                validated = validate_campaign_analysis_against_bundle(resp.parsed, bundle)
+                break
+            except (ProviderMalformedResponseError, ValueError) as exc:
+                last_exc = exc
+                self.tracker.record(
+                    case_id=bundle.request.case_id,
+                    provider=provider.provider_name,
+                    model_id=model_id,
+                    call_type="campaign_reasoning",
+                    cached=False,
+                    success=False,
+                    error=str(exc),
+                    retry_count=attempt,
+                )
+                if attempt == 1:
+                    raise
+            except Exception as exc:
+                self.tracker.record(
+                    case_id=bundle.request.case_id,
+                    provider=provider.provider_name,
+                    model_id=model_id,
+                    call_type="campaign_reasoning",
+                    cached=False,
+                    success=False,
+                    error=str(exc),
+                    retry_count=attempt,
+                )
+                raise
+
+        assert resp is not None and validated is not None
 
         self.tracker.record(
             case_id=bundle.request.case_id,

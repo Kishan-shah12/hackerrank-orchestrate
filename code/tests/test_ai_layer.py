@@ -31,6 +31,7 @@ from campaign_pilot.ai.schemas import (
     CreativeMediaType,
     EvidenceFinding,
     EvidenceStatus,
+    normalize_evidence_refs,
     validate_campaign_analysis_against_bundle,
 )
 from campaign_pilot.ai.usage_tracker import UsageTracker
@@ -181,6 +182,40 @@ def test_hallucinated_source_ids_rejected() -> None:
     )
     with pytest.raises(ValueError, match="Unknown ad_id"):
         validate_campaign_analysis_against_bundle(bad_ad, bundle)
+
+
+def test_evidence_refs_normalization_and_single_retry(tmp_path: Path) -> None:
+    bundle = get_evidence_bundle("case_01")
+    valid = {"ad_12", "delivery_02", "secondary-report_04"}
+    # Valid comma-joined + whitespace + duplicate -> splits, trims, deduplicates preserving order
+    assert normalize_evidence_refs([" ad_12 , delivery_02, ad_12 ", "secondary-report_04"], valid) == [
+        "ad_12",
+        "delivery_02",
+        "secondary-report_04",
+    ]
+    # Invalid token inside comma-joined string -> NOT split/repaired, rejected by validator
+    assert normalize_evidence_refs(["ad_12, FAKE_999"], valid) == ["ad_12, FAKE_999"]
+
+    joined = CampaignAnalysis.model_validate(
+        _valid_campaign_analysis_dict("case_01", "ad_12", "delivery_02", "ad_12, delivery_02")
+    )
+    validated = validate_campaign_analysis_against_bundle(joined, bundle)
+    assert validated.performance_findings[0].evidence_refs == ["ad_12", "delivery_02"]
+
+    # Single retry on malformed/invalid evidence_refs succeeds on 2nd attempt
+    bad_json = json.dumps(_valid_campaign_analysis_dict("case_01", "ad_12", "delivery_02", "FAKE_ID"))
+    good_json = json.dumps(_valid_campaign_analysis_dict("case_01", "ad_12", "delivery_02", "delivery_02"))
+    resp1 = SimpleNamespace(text=bad_json, usage_metadata=None)
+    resp2 = SimpleNamespace(text=good_json, usage_metadata=None)
+    sdk = _make_fake_sdk([resp1, resp2])
+    client = GeminiClient(api_key="dummy", sdk_client=sdk)
+    tracker = UsageTracker()
+    reasoner = CampaignReasoner(
+        client=client, cache=PersistentCache(tmp_path), tracker=tracker, creative_analyzer=None
+    )
+    res, _, _ = reasoner.analyze(bundle, analyze_media=False, use_cache=False)
+    assert res.case_id == "case_01"
+    assert sdk.models.generate_content.call_count == 2
 
 
 def test_creative_cache_hit_and_invalidation(tmp_path: Path) -> None:
