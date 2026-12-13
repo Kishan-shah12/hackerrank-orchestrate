@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from campaign_pilot.ai.gemini_client import GeminiConfigError
+from campaign_pilot.ai.providers.base import ProviderConfigError
 from campaign_pilot.allocation.decision_engine import decide_case
 from campaign_pilot.config import DEFAULT_PATHS
 from campaign_pilot.orchestrator import OUTPUT_COLUMNS, load_checkpoints, run_full_pipeline
@@ -32,8 +33,9 @@ def test_independent_evaluator_checks_all_37_sample_output_rows() -> None:
 
 
 def test_orchestrator_fails_closed_without_api_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_MODE", "gemini")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    with pytest.raises(GeminiConfigError):
+    with pytest.raises((GeminiConfigError, ProviderConfigError)):
         run_full_pipeline(
             checkpoint_path=tmp_path / "ckpt.jsonl",
             trace_path=tmp_path / "traces.jsonl",

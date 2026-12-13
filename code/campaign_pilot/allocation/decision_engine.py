@@ -10,7 +10,8 @@ from campaign_pilot.ai.cache import PersistentCache
 from campaign_pilot.ai.campaign_reasoner import CampaignReasoner
 from campaign_pilot.ai.creative_analyzer import CreativeAnalyzer
 from campaign_pilot.ai.experiment_analyzer import ExperimentAnalysisSummary, analyze_experiments
-from campaign_pilot.ai.gemini_client import GeminiClient
+from campaign_pilot.ai.providers.provider_manager import ProviderManager
+from campaign_pilot.ai.providers.routing import RoutingConfig
 from campaign_pilot.ai.schemas import CampaignAnalysis
 from campaign_pilot.ai.usage_tracker import UsageTracker
 from campaign_pilot.config import DEFAULT_PATHS, DatasetPaths
@@ -140,6 +141,7 @@ def decide_case(
     case_id: str,
     *,
     use_ai: bool = True,
+    ai_mode: Optional[str] = None,
     analyze_media: bool = True,
     use_cache: bool = True,
     model: Optional[str] = None,
@@ -154,21 +156,22 @@ def decide_case(
     exp_summaries = analyze_experiments(bundle)
 
     ai_analysis: Optional[CampaignAnalysis] = None
-    ai_mode = "diagnostic_no_ai"
+    active_ai_mode = "diagnostic_no_ai"
     active_tracker = tracker or UsageTracker()
 
     if use_ai:
-        client = GeminiClient(model=model)
+        routing = RoutingConfig.from_env(mode_override=ai_mode)
+        pm = ProviderManager(routing=routing)
         cache = PersistentCache(p.code_dir / ".cache")
-        creative_analyzer = CreativeAnalyzer(client=client, cache=cache, tracker=active_tracker)
+        creative_analyzer = CreativeAnalyzer(provider_manager=pm, cache=cache, tracker=active_tracker)
         reasoner = CampaignReasoner(
-            client=client,
+            provider_manager=pm,
             cache=cache,
             tracker=active_tracker,
             creative_analyzer=creative_analyzer,
         )
         ai_analysis, _, _ = reasoner.analyze(bundle, analyze_media=analyze_media, use_cache=use_cache)
-        ai_mode = "gemini"
+        active_ai_mode = routing.mode.value
 
     opt: OptimizationResult = optimize_allocations(bundle, scored, ai_analysis=ai_analysis)
 
@@ -215,7 +218,7 @@ def decide_case(
     decision = AllocationDecision(
         case_id=bundle.request.case_id,
         objective=bundle.request.objective,
-        ai_mode=ai_mode,
+        ai_mode=active_ai_mode,
         scored_candidates=scored,
         allocations=opt.allocations,
         unallocated_budget_usd=opt.unallocated_budget_usd,

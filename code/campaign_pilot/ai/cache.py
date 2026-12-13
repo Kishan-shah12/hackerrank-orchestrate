@@ -1,4 +1,4 @@
-"""Persistent, concurrency-safe local JSON cache for creative & campaign analyses."""
+"""Persistent, concurrency-safe local JSON cache keyed by provider, model, prompt, schema, and content."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import os
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Optional
 
 try:
     import fcntl
@@ -41,27 +41,49 @@ class PersistentCache:
         return ns_dir / f"{key}.json"
 
     @staticmethod
-    def hash_bytes_list(chunks: list[bytes], model_id: str, prompt_version: str) -> str:
+    def hash_bytes_list(
+        chunks: list[bytes],
+        model_id: str,
+        prompt_version: str,
+        *,
+        provider: str = "gemini",
+        schema_version: str = "v1",
+    ) -> str:
         h = hashlib.sha256()
         for chunk in chunks:
             h.update(chunk)
             h.update(b"\x00")
+        h.update(provider.encode("utf-8"))
+        h.update(b"|")
         h.update(model_id.encode("utf-8"))
         h.update(b"|")
         h.update(prompt_version.encode("utf-8"))
+        h.update(b"|")
+        h.update(schema_version.encode("utf-8"))
         return h.hexdigest()
 
     @staticmethod
-    def hash_text(text: str, model_id: str, prompt_version: str) -> str:
+    def hash_text(
+        text: str,
+        model_id: str,
+        prompt_version: str,
+        *,
+        provider: str = "gemini",
+        schema_version: str = "v1",
+    ) -> str:
         h = hashlib.sha256()
         h.update(text.encode("utf-8"))
+        h.update(b"|")
+        h.update(provider.encode("utf-8"))
         h.update(b"|")
         h.update(model_id.encode("utf-8"))
         h.update(b"|")
         h.update(prompt_version.encode("utf-8"))
+        h.update(b"|")
+        h.update(schema_version.encode("utf-8"))
         return h.hexdigest()
 
-    def get(self, namespace: str, key: str) -> dict[str, Any] | None:
+    def get(self, namespace: str, key: str) -> Optional[dict[str, Any]]:
         path = self._entry_path(namespace, key)
         if not path.exists():
             return None

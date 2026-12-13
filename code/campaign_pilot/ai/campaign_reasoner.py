@@ -1,9 +1,9 @@
-"""Evidence-grounded campaign reasoning using Gemini and Pydantic validation."""
+"""Evidence-grounded campaign reasoning supporting Ollama (local), Gemini (cloud), and Hybrid routing."""
 
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Optional
 
 from campaign_pilot.config import DEFAULT_PATHS
 from campaign_pilot.models import EvidenceBundle
@@ -12,6 +12,9 @@ from .cache import PersistentCache
 from .creative_analyzer import CreativeAnalyzer
 from .experiment_analyzer import ExperimentAnalysisSummary, analyze_experiments
 from .gemini_client import GeminiClient
+from .providers.gemini_provider import GeminiProvider
+from .providers.provider_manager import ProviderManager
+from .providers.routing import AIMode, RoutingConfig, TaskType
 from .schemas import (
     CampaignAnalysis,
     CreativeAnalysisResult,
@@ -21,6 +24,7 @@ from .schemas import (
 from .usage_tracker import UsageTracker
 
 REASONING_PROMPT_VERSION = "reasoning_v1"
+REASONING_SCHEMA_VERSION = "reasoning_schema_v1"
 
 
 def _load_reasoning_prompt() -> str:
@@ -33,7 +37,7 @@ def build_evidence_context(
     creative_analyses: dict[str, CreativeAnalysisResult],
     experiment_summaries: list[ExperimentAnalysisSummary],
 ) -> dict[str, Any]:
-    """Assemble a deterministic, compact JSON context from EvidenceBundle for Gemini."""
+    """Assemble a deterministic, compact JSON context from EvidenceBundle."""
     return {
         "request": {
             "case_id": bundle.request.case_id,
@@ -185,17 +189,37 @@ def build_evidence_context(
 
 
 class CampaignReasoner:
-    """Produces a validated CampaignAnalysis from an EvidenceBundle."""
+    """Produces a validated CampaignAnalysis from an EvidenceBundle via the routed AIProvider."""
 
     def __init__(
         self,
-        client: GeminiClient,
+        *,
         cache: PersistentCache,
         tracker: UsageTracker,
-        creative_analyzer: CreativeAnalyzer | None = None,
+        provider_manager: Optional[ProviderManager] = None,
+        client: Optional[GeminiClient] = None,
+        creative_analyzer: Optional[CreativeAnalyzer] = None,
         prompt_version: str = REASONING_PROMPT_VERSION,
     ) -> None:
-        self.client = client
+        if provider_manager is not None:
+            self.provider_manager = provider_manager
+        elif client is not None:
+            self.provider_manager = ProviderManager(
+                routing=RoutingConfig(
+                    mode=AIMode.GEMINI,
+                    allow_cloud_data=True,
+                    task_providers={
+                        TaskType.CAMPAIGN_REASONING: "gemini",
+                        TaskType.CREATIVE_IMAGE: "gemini",
+                        TaskType.CREATIVE_VIDEO: "gemini",
+                        TaskType.EXPERIMENT_INTERPRETATION: "gemini",
+                    },
+                ),
+                gemini_provider=GeminiProvider(client=client),
+            )
+        else:
+            self.provider_manager = ProviderManager()
+
         self.cache = cache
         self.tracker = tracker
         self.creative_analyzer = creative_analyzer
@@ -216,9 +240,18 @@ class CampaignReasoner:
             )
 
         experiment_summaries = analyze_experiments(bundle)
+        provider = self.provider_manager.get_provider(TaskType.CAMPAIGN_REASONING)
+        model_id = provider.get_model_for_task(TaskType.CAMPAIGN_REASONING.value)
+
         context = build_evidence_context(bundle, creative_analyses, experiment_summaries)
         context_json = json.dumps(context, sort_keys=True, ensure_ascii=False)
-        cache_key = self.cache.hash_text(context_json, self.client.model, self.prompt_version)
+        cache_key = self.cache.hash_text(
+            context_json,
+            model_id,
+            self.prompt_version,
+            provider=provider.provider_name,
+            schema_version=REASONING_SCHEMA_VERSION,
+        )
 
         if use_cache:
             cached = self.cache.get("campaign_reasoning", cache_key)
@@ -228,7 +261,8 @@ class CampaignReasoner:
                 )
                 self.tracker.record(
                     case_id=bundle.request.case_id,
-                    model_id=self.client.model,
+                    provider=provider.provider_name,
+                    model_id=model_id,
                     call_type="campaign_reasoning",
                     cached=True,
                     success=True,
@@ -243,16 +277,17 @@ class CampaignReasoner:
         )
 
         try:
-            call_res = self.client.generate_structured(
-                contents=[prompt_text],
+            resp = provider.generate_structured(
+                prompt=prompt_text,
                 system_instruction=self.system_prompt,
                 response_schema=CampaignAnalysis,
             )
-            validated = validate_campaign_analysis_against_bundle(call_res.parsed, bundle)
+            validated = validate_campaign_analysis_against_bundle(resp.parsed, bundle)
         except Exception as exc:
             self.tracker.record(
                 case_id=bundle.request.case_id,
-                model_id=self.client.model,
+                provider=provider.provider_name,
+                model_id=model_id,
                 call_type="campaign_reasoning",
                 cached=False,
                 success=False,
@@ -262,15 +297,17 @@ class CampaignReasoner:
 
         self.tracker.record(
             case_id=bundle.request.case_id,
-            model_id=call_res.model_id,
+            provider=resp.usage.provider,
+            model_id=resp.usage.model_id,
+            token_unit=resp.usage.token_unit,
             call_type="campaign_reasoning",
-            input_tokens=call_res.usage.input_tokens,
-            output_tokens=call_res.usage.output_tokens,
-            total_tokens=call_res.usage.total_tokens,
+            input_tokens=resp.usage.input_tokens,
+            output_tokens=resp.usage.output_tokens,
+            total_tokens=resp.usage.total_tokens,
             cached=False,
-            latency_ms=call_res.latency_ms,
+            latency_ms=resp.latency_ms,
             success=True,
-            retry_count=call_res.retry_count,
+            retry_count=resp.retry_count,
         )
 
         if use_cache:

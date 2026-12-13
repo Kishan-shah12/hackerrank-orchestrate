@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from campaign_pilot.ai.gemini_client import GeminiConfigError
+from campaign_pilot.ai.providers.base import PrivacyBlockedError, ProviderConfigError
 from campaign_pilot.ai.usage_tracker import UsageTracker
 from campaign_pilot.allocation.decision_engine import decide_case
 from campaign_pilot.config import DEFAULT_PATHS, DatasetPaths
@@ -113,7 +114,7 @@ def run_full_pipeline(
                     )
                     + "\n"
                 )
-        except GeminiConfigError:
+        except (GeminiConfigError, ProviderConfigError, PrivacyBlockedError):
             raise
         except Exception as exc:
             err_rec = {"case_id": req.case_id, "status": "error", "error": str(exc)}

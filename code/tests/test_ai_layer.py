@@ -14,6 +14,7 @@ from campaign_pilot.ai.cache import PersistentCache
 from campaign_pilot.ai.campaign_reasoner import CampaignReasoner
 from campaign_pilot.ai.creative_analyzer import CreativeAnalyzer, get_mime_type
 from campaign_pilot.ai.experiment_analyzer import analyze_experiments
+from campaign_pilot.ai.providers.base import ProviderModelError
 from campaign_pilot.ai.gemini_client import (
     GeminiClient,
     GeminiConfigError,
@@ -228,7 +229,7 @@ def test_errors_are_not_cached(tmp_path: Path) -> None:
     client = GeminiClient(api_key="dummy", sdk_client=sdk)
     analyzer = CreativeAnalyzer(client=client, cache=cache, tracker=tracker)
 
-    with pytest.raises(GeminiModelError):
+    with pytest.raises((GeminiModelError, ProviderModelError)):
         analyzer.analyze_ad(ad, case_id="case_01", use_cache=True)
 
     # Cache directory for creative_analysis must have 0 json entries

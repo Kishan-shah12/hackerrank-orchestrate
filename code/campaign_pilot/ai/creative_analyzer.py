@@ -1,21 +1,24 @@
-"""Multimodal creative asset analyzer with persistent SHA-256 caching and Gemini Files API reuse."""
+"""Multimodal creative asset analyzer supporting Ollama (local) and Gemini (cloud) providers."""
 
 from __future__ import annotations
 
-import hashlib
 import mimetypes
 from pathlib import Path
-from typing import Any
+from typing import Optional
 
 from campaign_pilot.config import DEFAULT_PATHS
 from campaign_pilot.models import AdVariant, EvidenceBundle
 
 from .cache import PersistentCache
 from .gemini_client import GeminiClient
+from .providers.gemini_provider import GeminiProvider
+from .providers.provider_manager import ProviderManager
+from .providers.routing import AIMode, RoutingConfig, TaskType
 from .schemas import CreativeAnalysisResult, CreativeMediaType
 from .usage_tracker import UsageTracker
 
 CREATIVE_PROMPT_VERSION = "creative_v1"
+CREATIVE_SCHEMA_VERSION = "creative_schema_v1"
 
 _MIME_OVERRIDES = {
     ".jpg": "image/jpeg",
@@ -47,55 +50,41 @@ def _load_creative_prompt() -> str:
 
 
 class CreativeAnalyzer:
-    """Inspects local image/carousel/video assets for ads in an EvidenceBundle."""
+    """Inspects local image/carousel/video assets using the routed AIProvider."""
 
     def __init__(
         self,
-        client: GeminiClient,
+        *,
         cache: PersistentCache,
         tracker: UsageTracker,
+        provider_manager: Optional[ProviderManager] = None,
+        client: Optional[GeminiClient] = None,
         prompt_version: str = CREATIVE_PROMPT_VERSION,
     ) -> None:
-        self.client = client
+        if provider_manager is not None:
+            self.provider_manager = provider_manager
+        elif client is not None:
+            # Legacy compatibility for mocked GeminiClient unit tests
+            self.provider_manager = ProviderManager(
+                routing=RoutingConfig(
+                    mode=AIMode.GEMINI,
+                    allow_cloud_data=True,
+                    task_providers={
+                        TaskType.CAMPAIGN_REASONING: "gemini",
+                        TaskType.CREATIVE_IMAGE: "gemini",
+                        TaskType.CREATIVE_VIDEO: "gemini",
+                        TaskType.EXPERIMENT_INTERPRETATION: "gemini",
+                    },
+                ),
+                gemini_provider=GeminiProvider(client=client, cache=cache),
+            )
+        else:
+            self.provider_manager = ProviderManager()
+
         self.cache = cache
         self.tracker = tracker
         self.prompt_version = prompt_version
         self.system_prompt = _load_creative_prompt()
-
-    def _get_or_upload_video(self, file_path: Path, mime_type: str, file_bytes: bytes, case_id: str) -> Any:
-        file_sha = hashlib.sha256(file_bytes).hexdigest()
-        cache_key = f"{file_sha}_{mime_type.replace('/', '_')}"
-        cached_ref = self.cache.get("uploaded_files", cache_key)
-        if cached_ref and cached_ref.get("name"):
-            try:
-                existing = self.client.get_uploaded_file(cached_ref["name"])
-                self.tracker.record(
-                    case_id=case_id,
-                    model_id=self.client.model,
-                    call_type="file_upload_reuse",
-                    media_calls=1,
-                    cached=True,
-                    success=True,
-                )
-                return existing
-            except Exception:
-                pass  # Re-upload if remote file expired or is unavailable
-
-        uploaded = self.client.upload_and_wait_file(file_path, mime_type=mime_type)
-        self.cache.set(
-            "uploaded_files",
-            cache_key,
-            {"name": getattr(uploaded, "name", None), "uri": getattr(uploaded, "uri", None)},
-        )
-        self.tracker.record(
-            case_id=case_id,
-            model_id=self.client.model,
-            call_type="file_upload",
-            media_calls=1,
-            cached=False,
-            success=True,
-        )
-        return uploaded
 
     def analyze_ad(
         self,
@@ -107,25 +96,36 @@ class CreativeAnalyzer:
         existing_assets = [a for a in ad.creative_assets if a.exists and a.resolved_path]
         missing_assets = [a for a in ad.creative_assets if not a.exists]
 
+        is_video = any(a.media_type == "video" for a in existing_assets)
+        task = TaskType.CREATIVE_VIDEO if is_video else TaskType.CREATIVE_IMAGE
+        provider = self.provider_manager.get_provider(task)
+        model_id = provider.get_model_for_task(task.value)
+
         media_chunks: list[bytes] = []
         for asset in existing_assets:
             media_chunks.append(Path(asset.resolved_path).read_bytes())  # type: ignore[arg-type]
 
         if not media_chunks:
-            # Text-only or missing media: hash ad metadata so we still cache deterministically
             meta_bytes = f"{ad.ad_id}|{ad.ad_copy or ''}|{ad.cta or ''}|missing={len(missing_assets)}".encode(
                 "utf-8"
             )
             media_chunks = [meta_bytes]
 
-        cache_key = self.cache.hash_bytes_list(media_chunks, self.client.model, self.prompt_version)
+        cache_key = self.cache.hash_bytes_list(
+            media_chunks,
+            model_id,
+            self.prompt_version,
+            provider=provider.provider_name,
+            schema_version=CREATIVE_SCHEMA_VERSION,
+        )
         if use_cache:
             cached = self.cache.get("creative_analysis", cache_key)
             if cached is not None:
                 result = CreativeAnalysisResult.model_validate(cached)
                 self.tracker.record(
                     case_id=case_id,
-                    model_id=self.client.model,
+                    provider=provider.provider_name,
+                    model_id=model_id,
                     call_type="creative_analysis",
                     media_calls=len(existing_assets),
                     cached=True,
@@ -133,45 +133,50 @@ class CreativeAnalyzer:
                 )
                 return result
 
-        # Determine media_type hint
         if not existing_assets:
             mtype_hint = CreativeMediaType.TEXT_ONLY
-        elif any(a.media_type == "video" for a in existing_assets):
+        elif is_video:
             mtype_hint = CreativeMediaType.VIDEO
         elif len(existing_assets) > 1:
             mtype_hint = CreativeMediaType.CAROUSEL
         else:
             mtype_hint = CreativeMediaType.IMAGE
 
-        contents: list[Any] = [
-            (
-                f"Analyze ad_id={ad.ad_id} (brand={ad.brand}, expected_media_type={mtype_hint.value}).\n"
-                f"Metadata ad_copy: {ad.ad_copy or '(none)'}\n"
-                f"Metadata cta: {ad.cta or '(none)'}\n"
-                f"Missing media files: {[a.relative_path for a in missing_assets]}"
-            )
-        ]
-
-        for asset, chunk in zip(existing_assets, media_chunks):
-            mime_type = get_mime_type(asset.extension or asset.relative_path)
-            if asset.media_type == "video":
-                uploaded = self._get_or_upload_video(
-                    Path(asset.resolved_path), mime_type, chunk, case_id=case_id  # type: ignore[arg-type]
-                )
-                contents.append(uploaded)
-            else:
-                contents.append(self.client.part_from_bytes(data=chunk, mime_type=mime_type))
+        prompt_text = (
+            f"Analyze ad_id={ad.ad_id} (brand={ad.brand}, expected_media_type={mtype_hint.value}).\n"
+            f"Metadata ad_copy: {ad.ad_copy or '(none)'}\n"
+            f"Metadata cta: {ad.cta or '(none)'}\n"
+            f"Missing media files: {[a.relative_path for a in missing_assets]}"
+        )
 
         try:
-            call_res = self.client.generate_structured(
-                contents=contents,
-                system_instruction=self.system_prompt,
-                response_schema=CreativeAnalysisResult,
-            )
+            if not existing_assets:
+                resp = provider.generate_structured(
+                    prompt=prompt_text,
+                    system_instruction=self.system_prompt,
+                    response_schema=CreativeAnalysisResult,
+                )
+            elif is_video:
+                video_asset = next(a for a in existing_assets if a.media_type == "video")
+                resp = provider.analyze_video(
+                    prompt=prompt_text,
+                    video_path=Path(video_asset.resolved_path),  # type: ignore[arg-type]
+                    system_instruction=self.system_prompt,
+                    response_schema=CreativeAnalysisResult,
+                )
+            else:
+                img_paths = [Path(a.resolved_path) for a in existing_assets]  # type: ignore[arg-type]
+                resp = provider.analyze_images(
+                    prompt=prompt_text,
+                    image_paths=img_paths,
+                    system_instruction=self.system_prompt,
+                    response_schema=CreativeAnalysisResult,
+                )
         except Exception as exc:
             self.tracker.record(
                 case_id=case_id,
-                model_id=self.client.model,
+                provider=provider.provider_name,
+                model_id=model_id,
                 call_type="creative_analysis",
                 media_calls=len(existing_assets),
                 cached=False,
@@ -180,19 +185,21 @@ class CreativeAnalyzer:
             )
             raise
 
-        parsed: CreativeAnalysisResult = call_res.parsed
+        parsed: CreativeAnalysisResult = resp.parsed
         self.tracker.record(
             case_id=case_id,
-            model_id=call_res.model_id,
+            provider=resp.usage.provider,
+            model_id=resp.usage.model_id,
+            token_unit=resp.usage.token_unit,
             call_type="creative_analysis",
-            input_tokens=call_res.usage.input_tokens,
-            output_tokens=call_res.usage.output_tokens,
-            total_tokens=call_res.usage.total_tokens,
+            input_tokens=resp.usage.input_tokens,
+            output_tokens=resp.usage.output_tokens,
+            total_tokens=resp.usage.total_tokens,
             media_calls=len(existing_assets),
             cached=False,
-            latency_ms=call_res.latency_ms,
+            latency_ms=resp.latency_ms,
             success=True,
-            retry_count=call_res.retry_count,
+            retry_count=resp.retry_count,
         )
 
         if use_cache:
