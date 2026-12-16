@@ -5,6 +5,8 @@ Evidence-grounded, multimodal marketing budget allocation agent and independent 
 - **Author**: Kishan Sah (`Kishan-shah12`)
 - **Repository**: https://github.com/Kishan-shah12/hackerrank-orchestrate
 
+![CampaignPilot AI Demo](./assets/hackerrank-orchestrate-december26.gif)
+
 ---
 
 ## 1. Setup
